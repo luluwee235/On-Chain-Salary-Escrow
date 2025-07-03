@@ -9,6 +9,12 @@
 (define-constant ERR_INVALID_MILESTONE (err u107))
 (define-constant ERR_CONTRACT_COMPLETED (err u108))
 
+(define-constant ERR_DISPUTE_NOT_FOUND (err u109))
+(define-constant ERR_DISPUTE_ALREADY_EXISTS (err u110))
+(define-constant ERR_DISPUTE_COOLDOWN_ACTIVE (err u111))
+(define-constant ERR_MILESTONE_NOT_DISPUTED (err u112))
+(define-constant DISPUTE_COOLDOWN_BLOCKS u2016)
+
 (define-map salary-contracts
   { contract-id: uint }
   {
@@ -226,6 +232,99 @@
 (define-read-only (is-employer-of-contract (contract-id uint) (user principal))
   (match (map-get? salary-contracts { contract-id: contract-id })
     contract-data (is-eq user (get employer contract-data))
+    false
+  )
+)
+
+
+(define-map milestone-disputes
+  { contract-id: uint, milestone-id: uint }
+  {
+    disputing-party: principal,
+    dispute-type: (string-ascii 20),
+    created-at: uint,
+    resolution-deadline: uint,
+    is-resolved: bool,
+    resolved-at: (optional uint),
+    resolved-in-favor-of: (optional principal)
+  }
+)
+
+(define-public (initiate-dispute (contract-id uint) (milestone-id uint) (dispute-type (string-ascii 20)))
+  (let (
+    (contract-data (unwrap! (map-get? salary-contracts { contract-id: contract-id }) ERR_CONTRACT_NOT_FOUND))
+    (milestone-data (unwrap! (map-get? milestones { contract-id: contract-id, milestone-id: milestone-id }) ERR_MILESTONE_NOT_FOUND))
+    (dispute-key { contract-id: contract-id, milestone-id: milestone-id })
+  )
+    (asserts! (get is-active contract-data) ERR_CONTRACT_COMPLETED)
+    (asserts! (or (is-eq tx-sender (get employer contract-data)) (is-eq tx-sender (get employee contract-data))) ERR_UNAUTHORIZED)
+    (asserts! (is-none (map-get? milestone-disputes dispute-key)) ERR_DISPUTE_ALREADY_EXISTS)
+    (asserts! (get is-completed milestone-data) ERR_MILESTONE_NOT_FOUND)
+    
+    (map-set milestone-disputes
+      dispute-key
+      {
+        disputing-party: tx-sender,
+        dispute-type: dispute-type,
+        created-at: stacks-block-height,
+        resolution-deadline: (+ stacks-block-height DISPUTE_COOLDOWN_BLOCKS),
+        is-resolved: false,
+        resolved-at: none,
+        resolved-in-favor-of: none
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (resolve-dispute (contract-id uint) (milestone-id uint))
+  (let (
+    (contract-data (unwrap! (map-get? salary-contracts { contract-id: contract-id }) ERR_CONTRACT_NOT_FOUND))
+    (milestone-data (unwrap! (map-get? milestones { contract-id: contract-id, milestone-id: milestone-id }) ERR_MILESTONE_NOT_FOUND))
+    (dispute-key { contract-id: contract-id, milestone-id: milestone-id })
+    (dispute-data (unwrap! (map-get? milestone-disputes dispute-key) ERR_DISPUTE_NOT_FOUND))
+  )
+    (asserts! (not (get is-resolved dispute-data)) ERR_DISPUTE_NOT_FOUND)
+    (asserts! (>= stacks-block-height (get resolution-deadline dispute-data)) ERR_DISPUTE_COOLDOWN_ACTIVE)
+    
+    (try! (as-contract (stx-transfer? (get amount milestone-data) tx-sender (get employee contract-data))))
+    
+    (map-set milestone-disputes
+      dispute-key
+      (merge dispute-data {
+        is-resolved: true,
+        resolved-at: (some stacks-block-height),
+        resolved-in-favor-of: (some (get employee contract-data))
+      })
+    )
+    
+    (map-set milestones
+      { contract-id: contract-id, milestone-id: milestone-id }
+      (merge milestone-data { approved-by-employer: true })
+    )
+    
+    (let (
+      (new-completed-count (+ (get completed-milestones contract-data) u1))
+    )
+      (map-set salary-contracts
+        { contract-id: contract-id }
+        (merge contract-data {
+          completed-milestones: new-completed-count,
+          is-active: (< new-completed-count (get total-milestones contract-data))
+        })
+      )
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-dispute (contract-id uint) (milestone-id uint))
+  (map-get? milestone-disputes { contract-id: contract-id, milestone-id: milestone-id })
+)
+
+(define-read-only (is-dispute-resolvable (contract-id uint) (milestone-id uint))
+  (match (map-get? milestone-disputes { contract-id: contract-id, milestone-id: milestone-id })
+    dispute-data (and (not (get is-resolved dispute-data)) (>= stacks-block-height (get resolution-deadline dispute-data)))
     false
   )
 )
