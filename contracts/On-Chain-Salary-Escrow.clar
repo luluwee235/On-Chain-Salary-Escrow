@@ -9,6 +9,12 @@
 (define-constant ERR_INVALID_MILESTONE (err u107))
 (define-constant ERR_CONTRACT_COMPLETED (err u108))
 
+(define-constant ERR_TEMPLATE_NOT_FOUND (err u200))
+(define-constant ERR_TEMPLATE_ALREADY_EXISTS (err u201))
+(define-constant ERR_INVALID_TEMPLATE (err u202))
+(define-constant ERR_BULK_CREATION_FAILED (err u203))
+(define-constant ERR_TEMPLATE_UNAUTHORIZED (err u204))
+
 (define-constant ERR_DISPUTE_NOT_FOUND (err u109))
 (define-constant ERR_DISPUTE_ALREADY_EXISTS (err u110))
 (define-constant ERR_DISPUTE_COOLDOWN_ACTIVE (err u111))
@@ -327,4 +333,119 @@
     dispute-data (and (not (get is-resolved dispute-data)) (>= stacks-block-height (get resolution-deadline dispute-data)))
     false
   )
+)
+
+(define-map contract-templates
+  { template-id: uint }
+  {
+    creator: principal,
+    name: (string-ascii 64),
+    base-amount: uint,
+    milestone-count: uint,
+    milestone-descriptions: (list 10 (string-ascii 256)),
+    created-at: uint,
+    usage-count: uint
+  }
+)
+
+(define-data-var next-template-id uint u1)
+
+(define-public (create-template 
+  (name (string-ascii 64))
+  (base-amount uint)
+  (milestone-count uint)
+  (milestone-descriptions (list 10 (string-ascii 256))))
+  (let (
+    (template-id (var-get next-template-id))
+  )
+    (asserts! (> base-amount u0) ERR_INVALID_TEMPLATE)
+    (asserts! (> milestone-count u0) ERR_INVALID_TEMPLATE)
+    (asserts! (<= milestone-count u10) ERR_INVALID_TEMPLATE)
+    (asserts! (is-none (map-get? contract-templates { template-id: template-id })) ERR_TEMPLATE_ALREADY_EXISTS)
+    
+    (map-set contract-templates
+      { template-id: template-id }
+      {
+        creator: tx-sender,
+        name: name,
+        base-amount: base-amount,
+        milestone-count: milestone-count,
+        milestone-descriptions: milestone-descriptions,
+        created-at: stacks-block-height,
+        usage-count: u0
+      }
+    )
+    
+    (var-set next-template-id (+ template-id u1))
+    (ok template-id)
+  )
+)
+
+(define-public (bulk-create-from-template
+  (template-id uint)
+  (employees (list 5 principal))
+  (salary-multipliers (list 5 uint)))
+  (let (
+    (template-data (unwrap! (map-get? contract-templates { template-id: template-id }) ERR_TEMPLATE_NOT_FOUND))
+    (employee-count (len employees))
+  )
+    (asserts! (is-eq employee-count (len salary-multipliers)) ERR_INVALID_TEMPLATE)
+    (asserts! (> employee-count u0) ERR_INVALID_TEMPLATE)
+    
+    (map-set contract-templates
+      { template-id: template-id }
+      (merge template-data { usage-count: (+ (get usage-count template-data) employee-count) })
+    )
+    
+    (ok (fold create-single-contract 
+      employees 
+      { template: template-data, multipliers: salary-multipliers, results: (list), index: u0 }))
+  )
+)
+
+(define-private (create-single-contract 
+  (employee principal) 
+  (acc { template: { creator: principal, name: (string-ascii 64), base-amount: uint, milestone-count: uint, milestone-descriptions: (list 10 (string-ascii 256)), created-at: uint, usage-count: uint }, multipliers: (list 5 uint), results: (list 5 uint), index: uint }))
+  (let (
+    (template-data (get template acc))
+    (multiplier (unwrap-panic (element-at (get multipliers acc) (get index acc))))
+    (total-amount (* (get base-amount template-data) multiplier))
+    (contract-id (var-get next-contract-id))
+    (amount-per-milestone (/ total-amount (get milestone-count template-data)))
+  )
+    (unwrap-panic (stx-transfer? total-amount tx-sender (as-contract tx-sender)))
+    
+    (map-set salary-contracts
+      { contract-id: contract-id }
+      {
+        employer: tx-sender,
+        employee: employee,
+        total-amount: total-amount,
+        amount-per-milestone: amount-per-milestone,
+        total-milestones: (get milestone-count template-data),
+        completed-milestones: u0,
+        created-at: stacks-block-height,
+        is-active: true
+      }
+    )
+    
+    (map create-milestone-entry 
+      (get milestone-descriptions template-data)
+      (generate-milestone-ids (get milestone-count template-data) contract-id))
+    
+    (var-set next-contract-id (+ contract-id u1))
+    
+    (merge acc { 
+      results: (unwrap-panic (as-max-len? (append (get results acc) contract-id) u5)),
+      index: (+ (get index acc) u1)
+    })
+  )
+)
+
+(define-read-only (get-template (template-id uint))
+  (map-get? contract-templates { template-id: template-id })
+)
+
+(define-read-only (get-next-template-id)
+  (var-get next-template-id)
 )
