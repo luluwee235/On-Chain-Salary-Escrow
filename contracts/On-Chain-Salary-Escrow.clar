@@ -21,6 +21,12 @@
 (define-constant ERR_MILESTONE_NOT_DISPUTED (err u112))
 (define-constant DISPUTE_COOLDOWN_BLOCKS u2016)
 
+(define-constant ERR_INVALID_RATING (err u300))
+(define-constant ERR_RATING_ALREADY_EXISTS (err u301))
+(define-constant ERR_MILESTONE_NOT_APPROVED (err u302))
+(define-constant MIN_RATING u1)
+(define-constant MAX_RATING u5)
+
 (define-map salary-contracts
   { contract-id: uint }
   {
@@ -448,4 +454,87 @@
 
 (define-read-only (get-next-template-id)
   (var-get next-template-id)
+)
+
+
+
+(define-map milestone-ratings
+  { contract-id: uint, milestone-id: uint }
+  {
+    rating: uint,
+    feedback: (string-ascii 256),
+    rated-at: uint,
+    rated-by: principal
+  }
+)
+
+(define-map employee-stats
+  { employee: principal }
+  {
+    total-ratings: uint,
+    rating-sum: uint,
+    total-milestones: uint
+  }
+)
+
+
+(define-public (rate-milestone 
+  (contract-id uint) 
+  (milestone-id uint) 
+  (rating uint) 
+  (feedback (string-ascii 256)))
+  (let (
+    (contract-data (unwrap! (map-get? salary-contracts { contract-id: contract-id }) ERR_CONTRACT_NOT_FOUND))
+    (milestone-data (unwrap! (map-get? milestones { contract-id: contract-id, milestone-id: milestone-id }) ERR_MILESTONE_NOT_FOUND))
+    (rating-key { contract-id: contract-id, milestone-id: milestone-id })
+    (employee (get employee contract-data))
+  )
+    (asserts! (is-eq tx-sender (get employer contract-data)) ERR_UNAUTHORIZED)
+    (asserts! (get approved-by-employer milestone-data) ERR_MILESTONE_NOT_APPROVED)
+    (asserts! (and (>= rating MIN_RATING) (<= rating MAX_RATING)) ERR_INVALID_RATING)
+    (asserts! (is-none (map-get? milestone-ratings rating-key)) ERR_RATING_ALREADY_EXISTS)
+    
+    (map-set milestone-ratings
+      rating-key
+      {
+        rating: rating,
+        feedback: feedback,
+        rated-at: stacks-block-height,
+        rated-by: tx-sender
+      }
+    )
+    
+    (let (
+      (current-stats (default-to 
+        { total-ratings: u0, rating-sum: u0, total-milestones: u0 }
+        (map-get? employee-stats { employee: employee })))
+    )
+      (map-set employee-stats
+        { employee: employee }
+        {
+          total-ratings: (+ (get total-ratings current-stats) u1),
+          rating-sum: (+ (get rating-sum current-stats) rating),
+          total-milestones: (+ (get total-milestones current-stats) u1)
+        }
+      )
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-milestone-rating (contract-id uint) (milestone-id uint))
+  (map-get? milestone-ratings { contract-id: contract-id, milestone-id: milestone-id })
+)
+
+(define-read-only (get-employee-average-rating (employee principal))
+  (match (map-get? employee-stats { employee: employee })
+    stats (if (> (get total-ratings stats) u0)
+      (ok (/ (get rating-sum stats) (get total-ratings stats)))
+      (ok u0))
+    (ok u0)
+  )
+)
+
+(define-read-only (get-employee-stats (employee principal))
+  (map-get? employee-stats { employee: employee })
 )
