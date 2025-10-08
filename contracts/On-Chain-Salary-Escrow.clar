@@ -27,6 +27,10 @@
 (define-constant MIN_RATING u1)
 (define-constant MAX_RATING u5)
 
+(define-constant ERR_GRACE_PERIOD_ACTIVE (err u113))
+(define-constant ERR_MILESTONE_NOT_COMPLETED (err u114))
+(define-constant DEFAULT_GRACE_PERIOD_BLOCKS u1008)
+
 (define-map salary-contracts
   { contract-id: uint }
   {
@@ -537,4 +541,80 @@
 
 (define-read-only (get-employee-stats (employee principal))
   (map-get? employee-stats { employee: employee })
+)
+
+(define-map auto-payment-config
+  { contract-id: uint }
+  {
+    grace-period-blocks: uint,
+    auto-payment-enabled: bool
+  }
+)
+
+(define-public (configure-auto-payment (contract-id uint) (grace-period-blocks uint) (enabled bool))
+  (let (
+    (contract-data (unwrap! (map-get? salary-contracts { contract-id: contract-id }) ERR_CONTRACT_NOT_FOUND))
+  )
+    (asserts! (is-eq tx-sender (get employer contract-data)) ERR_UNAUTHORIZED)
+    (asserts! (>= grace-period-blocks u144) ERR_INVALID_AMOUNT)
+    (map-set auto-payment-config
+      { contract-id: contract-id }
+      { grace-period-blocks: grace-period-blocks, auto-payment-enabled: enabled }
+    )
+    (ok true)
+  )
+)
+
+(define-public (auto-claim-milestone (contract-id uint) (milestone-id uint))
+  (let (
+    (contract-data (unwrap! (map-get? salary-contracts { contract-id: contract-id }) ERR_CONTRACT_NOT_FOUND))
+    (milestone-data (unwrap! (map-get? milestones { contract-id: contract-id, milestone-id: milestone-id }) ERR_MILESTONE_NOT_FOUND))
+    (config (default-to { grace-period-blocks: DEFAULT_GRACE_PERIOD_BLOCKS, auto-payment-enabled: true }
+                         (map-get? auto-payment-config { contract-id: contract-id })))
+    (completed-at-block (unwrap! (get completed-at milestone-data) ERR_MILESTONE_NOT_COMPLETED))
+    (grace-deadline (+ completed-at-block (get grace-period-blocks config)))
+  )
+    (asserts! (is-eq tx-sender (get employee contract-data)) ERR_UNAUTHORIZED)
+    (asserts! (get is-active contract-data) ERR_CONTRACT_COMPLETED)
+    (asserts! (get is-completed milestone-data) ERR_MILESTONE_NOT_COMPLETED)
+    (asserts! (not (get approved-by-employer milestone-data)) ERR_MILESTONE_ALREADY_COMPLETED)
+    (asserts! (get auto-payment-enabled config) ERR_UNAUTHORIZED)
+    (asserts! (>= stacks-block-height grace-deadline) ERR_GRACE_PERIOD_ACTIVE)
+    
+    (try! (as-contract (stx-transfer? (get amount milestone-data) tx-sender (get employee contract-data))))
+    
+    (map-set milestones
+      { contract-id: contract-id, milestone-id: milestone-id }
+      (merge milestone-data { approved-by-employer: true })
+    )
+    
+    (let (
+      (new-completed-count (+ (get completed-milestones contract-data) u1))
+    )
+      (map-set salary-contracts
+        { contract-id: contract-id }
+        (merge contract-data {
+          completed-milestones: new-completed-count,
+          is-active: (< new-completed-count (get total-milestones contract-data))
+        })
+      )
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (is-milestone-auto-claimable (contract-id uint) (milestone-id uint))
+  (match (map-get? milestones { contract-id: contract-id, milestone-id: milestone-id })
+    milestone-data (match (get completed-at milestone-data)
+      completed-block (let (
+        (config (default-to { grace-period-blocks: DEFAULT_GRACE_PERIOD_BLOCKS, auto-payment-enabled: true }
+                           (map-get? auto-payment-config { contract-id: contract-id })))
+      )
+        (and (get is-completed milestone-data)
+             (not (get approved-by-employer milestone-data))
+             (get auto-payment-enabled config)
+             (>= stacks-block-height (+ completed-block (get grace-period-blocks config)))))
+      false)
+    false
+  )
 )
