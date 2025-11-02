@@ -21,6 +21,11 @@
 (define-constant ERR_MILESTONE_NOT_DISPUTED (err u112))
 (define-constant DISPUTE_COOLDOWN_BLOCKS u2016)
 
+(define-constant ERR_INVALID_MODIFIER (err u400))
+(define-constant ERR_MODIFIER_AFTER_APPROVAL (err u401))
+(define-constant MIN_MODIFIER u50)
+(define-constant MAX_MODIFIER u200)
+
 (define-constant ERR_INVALID_RATING (err u300))
 (define-constant ERR_RATING_ALREADY_EXISTS (err u301))
 (define-constant ERR_MILESTONE_NOT_APPROVED (err u302))
@@ -616,5 +621,97 @@
              (>= stacks-block-height (+ completed-block (get grace-period-blocks config)))))
       false)
     false
+  )
+)
+
+
+(define-map milestone-modifiers
+  { contract-id: uint, milestone-id: uint }
+  {
+    modifier: uint,
+    reason: (string-ascii 128),
+    set-at: uint,
+    set-by: principal
+  }
+)
+
+(define-public (set-milestone-modifier
+  (contract-id uint)
+  (milestone-id uint)
+  (modifier uint)
+  (reason (string-ascii 128)))
+  (let (
+    (contract-data (unwrap! (map-get? salary-contracts { contract-id: contract-id }) ERR_CONTRACT_NOT_FOUND))
+    (milestone-data (unwrap! (map-get? milestones { contract-id: contract-id, milestone-id: milestone-id }) ERR_MILESTONE_NOT_FOUND))
+  )
+    (asserts! (is-eq tx-sender (get employer contract-data)) ERR_UNAUTHORIZED)
+    (asserts! (get is-active contract-data) ERR_CONTRACT_COMPLETED)
+    (asserts! (not (get approved-by-employer milestone-data)) ERR_MODIFIER_AFTER_APPROVAL)
+    (asserts! (and (>= modifier MIN_MODIFIER) (<= modifier MAX_MODIFIER)) ERR_INVALID_MODIFIER)
+    
+    (map-set milestone-modifiers
+      { contract-id: contract-id, milestone-id: milestone-id }
+      {
+        modifier: modifier,
+        reason: reason,
+        set-at: stacks-block-height,
+        set-by: tx-sender
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (approve-milestone-with-modifier (contract-id uint) (milestone-id uint))
+  (let (
+    (contract-data (unwrap! (map-get? salary-contracts { contract-id: contract-id }) ERR_CONTRACT_NOT_FOUND))
+    (milestone-data (unwrap! (map-get? milestones { contract-id: contract-id, milestone-id: milestone-id }) ERR_MILESTONE_NOT_FOUND))
+    (base-amount (get amount milestone-data))
+    (modifier-data (map-get? milestone-modifiers { contract-id: contract-id, milestone-id: milestone-id }))
+    (final-amount (match modifier-data
+      mod-info (/ (* base-amount (get modifier mod-info)) u100)
+      base-amount))
+  )
+    (asserts! (is-eq tx-sender (get employer contract-data)) ERR_UNAUTHORIZED)
+    (asserts! (get is-active contract-data) ERR_CONTRACT_COMPLETED)
+    (asserts! (get is-completed milestone-data) ERR_MILESTONE_ALREADY_COMPLETED)
+    (asserts! (not (get approved-by-employer milestone-data)) ERR_MILESTONE_ALREADY_COMPLETED)
+    
+    (try! (as-contract (stx-transfer? final-amount tx-sender (get employee contract-data))))
+    
+    (map-set milestones
+      { contract-id: contract-id, milestone-id: milestone-id }
+      (merge milestone-data { approved-by-employer: true })
+    )
+    
+    (let (
+      (new-completed-count (+ (get completed-milestones contract-data) u1))
+    )
+      (map-set salary-contracts
+        { contract-id: contract-id }
+        (merge contract-data {
+          completed-milestones: new-completed-count,
+          is-active: (< new-completed-count (get total-milestones contract-data))
+        })
+      )
+    )
+    (ok final-amount)
+  )
+)
+
+(define-read-only (get-milestone-modifier (contract-id uint) (milestone-id uint))
+  (map-get? milestone-modifiers { contract-id: contract-id, milestone-id: milestone-id })
+)
+
+(define-read-only (calculate-adjusted-amount (contract-id uint) (milestone-id uint))
+  (match (map-get? milestones { contract-id: contract-id, milestone-id: milestone-id })
+    milestone-data (let (
+      (base-amount (get amount milestone-data))
+      (modifier-data (map-get? milestone-modifiers { contract-id: contract-id, milestone-id: milestone-id }))
+    )
+      (ok (match modifier-data
+        mod-info (/ (* base-amount (get modifier mod-info)) u100)
+        base-amount)))
+    ERR_MILESTONE_NOT_FOUND
   )
 )
